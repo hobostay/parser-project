@@ -1,0 +1,12 @@
+# Parser Lab 配置
+course: Parser Lab
+topics:
+  - name: JSON
+    enabled: true
+  - name: YAML
+    enabled: true
+  - name: XML
+    enabled: true
+lesson:
+  number: 1
+  notes: null

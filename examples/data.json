@@ -1,0 +1,5 @@
+{
+  "course": "Parser Lab",
+  "topics": ["JSON", "YAML", "XML"],
+  "lesson": { "number": 1, "published": true }
+}
