@@ -25,7 +25,13 @@ npm run format:check
 在本项目内运行 `npm run build` 后，可用包名自引用。项目内的测试直接导入 `src/index.ts` 对应的 ESM 入口。
 
 ```ts
-import { parseJSON, parseYAML, parseXML, ParseError } from "parser-project";
+import {
+  parseJSON,
+  parseYAML,
+  parseYAMLStream,
+  parseXML,
+  ParseError,
+} from "parser-project";
 import type { XMLNode } from "parser-project";
 
 const json: unknown = parseJSON('{"ready":true,"values":[1,2]}');
@@ -35,6 +41,8 @@ const lossless = parseJSON('{"id":9007199254740993}', {
   maxDepth: 1000,
 });
 const yaml: unknown = parseYAML("ready: true\nvalues:\n  - 1\n  - 2");
+const losslessYaml = parseYAML("id: 9007199254740993", { numbers: "string" });
+const documents = parseYAMLStream("---\na: 1\n---\nb: 2\n");
 const xml: XMLNode = parseXML('<p id="1">Hello <b/> world.</p>');
 
 if (xml.type === "element") {
@@ -78,12 +86,18 @@ npm run parse -- xml examples/data.xml
 
 ### YAML
 
-预处理把非空、非注释行转成带原始位置和缩进的行记录。块解析器通过缩进决定递归层级，通过 `-` 或映射分隔符决定块类型。标量解析器处理类型转换和引号转义。
+解析器按 YAML 1.2 的结构实现：块式/流式集合共用递归下降解析器，缩进决定块层级，流式节点由括号和逗号定界；标量按核心模式解析，锚点、标签和合并键在节点构造时应用。
 
-- 支持以空格缩进的块映射和块序列，以及单行根标量。根缩进为零，同一块内条目对齐，子块缩进必须大于父条目。支持 `- name: value`，后续键与第一个键对齐。嵌套序列可将子项写在单独的缩进行上。
-- 映射键为非空的普通字符串或带引号的字符串，重复键报错。映射冒号后需有空格或位于行尾。普通字符串中的 `#` 仅在行首或前面有空白时开始注释。
-- 支持普通字符串、单引号字符串（用两个单引号表示一个单引号）、双引号字符串（支持 `\n`、`\r`、`\t`、`\uXXXX`、反斜杠、双引号和斜杠转义）。支持无前导零的有限十进制数及指数、大小写不敏感的 `true`、`false`、`null`，以及 `~`。空文档、缺省映射值和缺省列表项解析为 `null`。日期等未做类型推断的普通标量保留为字符串。
-- 拒绝锚点、别名、标签、合并键、显式复杂键、流式集合、块标量、多行标量、文档标记、指令、多个文档、BOM 和字面制表符。省略子序列缩进和同一行内的紧凑嵌套序列也超出支持范围。
+- 块结构：块映射、块序列、indentless 序列、紧凑嵌套（`- key: value`、`- - item`）、显式键 `? key` / `: value`、空键和空值、注释与空行。
+- 流结构：嵌套和多行 `[a, {b: c}]`、单对映射 `[a: b]`、空键/空值、尾随逗号、注释。流式续行必须比所属块缩进更深。
+- 标量：核心模式（空值/`~`/`null`、`true`/`false`、十进制与 `0o`/`0x` 整数、小数/指数/`.inf`/`.nan`，其余为字符串），普通、单引号、双引号及多行折叠。双引号支持 `\0 \a \b \t \n \v \f \r \e \" \\ \/ \N \_ \L \P \xXX \uXXXX \UXXXXXXXX` 和转义换行。日期保留为字符串。
+- 块标量：`|` 与 `>`，缩进指示符（1-9）与 chomping（`-`/`+`），支持更多缩进行、前导空行和行尾空白规则。
+- 锚点/别名：可用于任意节点，别名返回同一引用并支持递归结构；未定义别名报错，使用次数由 `maxAliasCount`（默认 10000）限制。
+- 标签：`!!str`、`!!null`、`!!bool`、`!!int`、`!!float`、`!!binary`（返回 `Uint8Array`）以及 `!!seq`/`!!map`/`!!set`/`!!omap`/`!!pairs`；支持 `%TAG` 句柄、`!<verbatim>` 和非特定标签 `!`（标量按字符串处理），未知标签保留底层值。
+- 合并键 `<<` 接受映射或映射序列；复杂映射键通过 `JSON.stringify` 转成字符串键。
+- 文档流：支持 `---`/`...`、`%YAML` 与 `%TAG` 指令、未知指令忽略和 BOM。默认拒绝多文档；`documents: "first"` 返回第一个文档，`"all"` 返回数组（也可使用 `parseYAMLStream`）。
+- 选项：`duplicateKeys` 默认 `"last"`（可设 `"error"`），`numbers: "string"` 保留数字原文，`maxDepth` 默认 1000，`maxAliasCount` 默认 10000。
+- 会报错的情况：制表符用作缩进、文档标记出现在引号或流式集合内、流式序列中跨行的隐式键、非法转义、未定义别名、别名节点附加锚点或标签、重复 `%YAML` 指令、`%YAML` 后的多余内容。解析器不读取外部资源。
 
 ### XML
 
