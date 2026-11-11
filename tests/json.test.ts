@@ -68,4 +68,54 @@ describe("parseJSON", () => {
       /JSON line 3, column 3/,
     );
   });
+
+  it("guards nesting depth instead of overflowing the call stack", () => {
+    const atLimit = "[".repeat(1000) + "]".repeat(1000);
+    expect(() => parseJSON(atLimit)).not.toThrow();
+    expect(() => parseJSON("[" + atLimit + "]")).toThrow(
+      /maximum nesting depth of 1000/,
+    );
+    expect(() => parseJSON("[[[0]]]", { maxDepth: 2 })).toThrow(ParseError);
+    expect(parseJSON("[[[0]]]", { maxDepth: 3 })).toEqual([[[0]]]);
+    expect(parseJSON("0", { maxDepth: 0 })).toBe(0);
+    expect(() => parseJSON("[]", { maxDepth: 0 })).toThrow(ParseError);
+    expect(() => parseJSON("1", { maxDepth: 1.5 })).toThrow(RangeError);
+    expect(() => parseJSON("1", { maxDepth: -1 })).toThrow(RangeError);
+  });
+
+  it("optionally skips one leading byte order mark", () => {
+    expect(() => parseJSON("\uFEFF{}")).toThrow(ParseError);
+    expect(parseJSON("\uFEFF{}", { allowBOM: true })).toEqual({});
+    expect(parseJSON("\uFEFF[1]", { allowBOM: true })).toEqual([1]);
+    expect(() => parseJSON(" \uFEFF{}", { allowBOM: true })).toThrow(
+      ParseError,
+    );
+    expect(() => parseJSON("\uFEFF\uFEFF{}", { allowBOM: true })).toThrow(
+      ParseError,
+    );
+  });
+
+  it("optionally preserves the exact text of number literals", () => {
+    expect(
+      parseJSON('[9007199254740993,1.20e+03,-0,1E400,"7"]', {
+        numbers: "string",
+      }),
+    ).toEqual(["9007199254740993", "1.20e+03", "-0", "1E400", "7"]);
+    expect(
+      parseJSON('{"n":0.00000000000000000001}', { numbers: "string" }),
+    ).toEqual({
+      n: "0.00000000000000000001",
+    });
+    expect(parseJSON("[1,2.5]", { numbers: "number" })).toEqual([1, 2.5]);
+  });
+
+  it("optionally rejects duplicate object keys", () => {
+    expect(parseJSON('{"a":1,"a":2}')).toEqual({ a: 2 });
+    expect(() =>
+      parseJSON('{"a":1,"a":2}', { duplicateKeys: "error" }),
+    ).toThrow(/Duplicate object key/);
+    expect(() =>
+      parseJSON('{"__proto__":1,"__proto__":2}', { duplicateKeys: "error" }),
+    ).toThrow(/Duplicate object key/);
+  });
 });

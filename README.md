@@ -29,6 +29,11 @@ import { parseJSON, parseYAML, parseXML, ParseError } from "parser-project";
 import type { XMLNode } from "parser-project";
 
 const json: unknown = parseJSON('{"ready":true,"values":[1,2]}');
+const lossless = parseJSON('{"id":9007199254740993}', {
+  numbers: "string",
+  duplicateKeys: "error",
+  maxDepth: 1000,
+});
 const yaml: unknown = parseYAML("ready: true\nvalues:\n  - 1\n  - 2");
 const xml: XMLNode = parseXML('<p id="1">Hello <b/> world.</p>');
 
@@ -63,10 +68,13 @@ npm run parse -- xml examples/data.xml
 
 扫描游标在原始字符串中跳过 JSON 空白，识别字符串、数字和字面量。递归下降函数根据下一个字符选择值的语法分支，并在对象和数组中检查分隔符。
 
-- 支持对象、数组、字符串、数字、布尔值和 `null`，以及任意类型的根值。
+- 支持对象、数组、字符串、数字、布尔值和 `null`，以及任意类型的根值；空对象和空数组解析为空容器。
 - 字符串按 JSON 规则处理转义和 `\uXXXX`，Unicode 转义按 UTF-16 代码单元保留。
-- 数字支持小数和指数，精度与溢出遵循 JavaScript `number`。重复键以最后一个值为准。
-- 空输入、BOM、注释、尾随逗号、非法数字和根值后的额外内容会报错。
+- 数字支持小数和指数，默认精度与溢出遵循 JavaScript `number`（`1e400` 为 `Infinity`，`-0` 保留符号）。传入 `{ numbers: "string" }` 时，数字以字面量原文返回，不做精度或范围转换。
+- 重复键默认以最后一个值为准；传入 `{ duplicateKeys: "error" }` 时重复键会报错。
+- 默认最多嵌套 1000 层对象或数组，超出时抛出 `ParseError`，避免调用栈溢出。可用 `maxDepth` 调整，设为 `Infinity` 关闭该保护（极深输入可能导致 `RangeError`）。
+- 默认拒绝 BOM；传入 `{ allowBOM: true }` 时忽略开头的一个 U+FEFF。
+- 空输入、注释、尾随逗号、非法数字、根值后的额外内容、非法转义和控制字符会报错。
 
 ### YAML
 
