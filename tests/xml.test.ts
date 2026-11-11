@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ParseError, parseXML, parseXMLDocument } from "../src/index.js";
+import {
+  ParseError,
+  parseXML,
+  parseXMLBytes,
+  parseXMLDocument,
+  parseXMLDocumentBytes,
+} from "../src/index.js";
 
 describe("parseXML", () => {
   it("preserves mixed content order, whitespace, and attribute names", () => {
@@ -229,5 +235,213 @@ describe("parseXML", () => {
     expect(() => parseXML("<root>\n  <item></root>")).toThrow(
       /XML line 2, column 9.*Expected <\/item>, found <\/root>/,
     );
+  });
+
+  describe("parseXML external resources", () => {
+    it("loads external DTD subsets and external entities through a resolver", () => {
+      const files: Record<string, string> = {
+        "a.dtd": '<!ELEMENT r (#PCDATA)><!ENTITY e SYSTEM "e.ent">',
+        "e.ent": "<b>hello</b>",
+      };
+      expect(
+        parseXML('<!DOCTYPE r SYSTEM "a.dtd"><r>&e;</r>', {
+          resolveExternal: (_publicId, systemId) => files[systemId] ?? null,
+        }),
+      ).toEqual({
+        type: "element",
+        name: "r",
+        attributes: {},
+        children: [
+          {
+            type: "element",
+            name: "b",
+            attributes: {},
+            children: [{ type: "text", value: "hello" }],
+          },
+        ],
+      });
+    });
+
+    it("expands external parameter entities declared in the internal subset", () => {
+      const files: Record<string, string> = {
+        "a.dtd": '<![%mode;[<!ELEMENT r EMPTY><!ATTLIST r x CDATA "v">]]>',
+      };
+      expect(
+        parseXML(
+          '<!DOCTYPE r SYSTEM "a.dtd" [<!ENTITY % mode "INCLUDE">]><r/>',
+          {
+            resolveExternal: (_publicId, systemId) => files[systemId] ?? null,
+          },
+        ),
+      ).toEqual({
+        type: "element",
+        name: "r",
+        attributes: { x: "v" },
+        children: [],
+      });
+    });
+
+    it("requires a resolver for external resources", () => {
+      expect(parseXML('<!DOCTYPE r SYSTEM "a.dtd"><r/>').name).toBe("r");
+      expect(() =>
+        parseXML('<!DOCTYPE r [<!ENTITY e SYSTEM "e.ent">]><r>&e;</r>'),
+      ).toThrow(/resolveExternal/);
+    });
+
+    it("rejects external entity references in standalone documents", () => {
+      expect(() =>
+        parseXML(
+          '<?xml version="1.0" standalone="yes"?><!DOCTYPE r SYSTEM "a.dtd" [<!ELEMENT r (#PCDATA)>]><r>&e;</r>',
+          {
+            resolveExternal: () => '<!ELEMENT r (#PCDATA)><!ENTITY e "x">',
+          },
+        ),
+      ).toThrow(/standalone/);
+    });
+  });
+
+  describe("parseXML byte input and encodings", () => {
+    it("decodes UTF-16, ISO-8859-1, and ASCII byte input", () => {
+      const text = "<r>中</r>";
+      const bytes: number[] = [0xff, 0xfe];
+      for (let index = 0; index < text.length; index++) {
+        const code = text.charCodeAt(index);
+        bytes.push(code & 0xff, code >> 8);
+      }
+      expect(parseXMLBytes(new Uint8Array(bytes))).toEqual({
+        type: "element",
+        name: "r",
+        attributes: {},
+        children: [{ type: "text", value: "中" }],
+      });
+
+      const latin1 = new Uint8Array([
+        ...new TextEncoder().encode(
+          '<?xml version="1.0" encoding="ISO-8859-1"?><r>',
+        ),
+        0xe9,
+        ...new TextEncoder().encode("</r>"),
+      ]);
+      expect(parseXMLDocumentBytes(latin1).children[0]).toEqual({
+        type: "element",
+        name: "r",
+        attributes: {},
+        children: [{ type: "text", value: "é" }],
+      });
+      expect(() =>
+        parseXMLBytes(new Uint8Array([0x3c, 0x72, 0x3e, 0xff])),
+      ).toThrow(ParseError);
+    });
+
+    it("applies XML 1.1 line endings and literal character rules", () => {
+      expect(parseXML('<?xml version="1.1"?><foo\u0085bar="x"/>')).toEqual({
+        type: "element",
+        name: "foo",
+        attributes: { bar: "x" },
+        children: [],
+      });
+      expect(() => parseXML('<?xml version="1.1"?><r>\u0080</r>')).toThrow(
+        ParseError,
+      );
+    });
+  });
+
+  describe("parseXML namespaces", () => {
+    it("validates bindings and exposes expanded names", () => {
+      expect(
+        parseXML('<a xmlns="urn:a" xmlns:p="urn:p"><p:b p:x="1" y="2"/></a>', {
+          namespaces: true,
+        }),
+      ).toEqual({
+        type: "element",
+        name: "a",
+        attributes: { xmlns: "urn:a", "xmlns:p": "urn:p" },
+        children: [
+          {
+            type: "element",
+            name: "p:b",
+            attributes: { "p:x": "1", y: "2" },
+            children: [],
+            namespaceURI: "urn:p",
+            localName: "b",
+            prefix: "p",
+            attributeNamespaces: {
+              "p:x": { namespaceURI: "urn:p", localName: "x", prefix: "p" },
+              y: { namespaceURI: "", localName: "y", prefix: undefined },
+            },
+          },
+        ],
+        namespaceURI: "urn:a",
+        localName: "a",
+        attributeNamespaces: {},
+      });
+    });
+
+    it("rejects unbound prefixes, bad QNames, and duplicate expanded names", () => {
+      expect(() => parseXML("<p:a/>", { namespaces: true })).toThrow(
+        /Unbound namespace prefix/,
+      );
+      expect(() => parseXML("<a:b:c/>", { namespaces: true })).toThrow(
+        ParseError,
+      );
+      expect(() =>
+        parseXML('<r xmlns:p="u" xmlns:q="u" p:x="1" q:x="2"/>', {
+          namespaces: true,
+        }),
+      ).toThrow(/Duplicate attribute/);
+      expect(() =>
+        parseXML("<r><?p:x data?></r>", { namespaces: true }),
+      ).toThrow(ParseError);
+    });
+
+    it("supports Namespaces 1.1 prefix undeclaration", () => {
+      expect(() =>
+        parseXML('<r xmlns:p="u"><c xmlns:p=""/></r>', {
+          namespaces: "1.0",
+        }),
+      ).toThrow(/undeclaration/);
+      expect(() =>
+        parseXML('<r xmlns:p="u"><c xmlns:p=""><p:x/></c></r>', {
+          namespaces: "1.1",
+        }),
+      ).toThrow(/Unbound namespace prefix/);
+    });
+  });
+
+  describe("parseXML DTD normalization and entity values", () => {
+    it("normalizes tokenized attribute values", () => {
+      expect(
+        parseXML(
+          '<!DOCTYPE r [<!ATTLIST r a NMTOKEN #IMPLIED>]><r a="  x   y  "/>',
+        ),
+      ).toEqual({
+        type: "element",
+        name: "r",
+        attributes: { a: "x y" },
+        children: [],
+      });
+    });
+
+    it("expands character references in entity values before parsing markup", () => {
+      expect(
+        parseXML('<!DOCTYPE r [<!ENTITY e "&#60;b>x</b>">]><r>&e;</r>'),
+      ).toEqual({
+        type: "element",
+        name: "r",
+        attributes: {},
+        children: [
+          {
+            type: "element",
+            name: "b",
+            attributes: {},
+            children: [{ type: "text", value: "x" }],
+          },
+        ],
+      });
+    });
+
+    it("accepts XML version numbers in the 1.x series", () => {
+      expect(parseXML('<?xml version="1.7"?><r/>').name).toBe("r");
+    });
   });
 });
