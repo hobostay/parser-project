@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { inspect } from "node:util";
-import { parseJSON, parseXML, parseYAML } from "./index.js";
+import { parseJSON, parseXMLBytes, parseYAML } from "./index.js";
 
 const help = `Usage: npm run parse -- <json|yaml|xml> <file>
        npm run parse -- --help`;
@@ -12,15 +12,8 @@ async function main(args: string[]): Promise<void> {
   }
 
   const [format, path] = args;
-  const parser =
-    format === "json"
-      ? parseJSON
-      : format === "yaml"
-        ? parseYAML
-        : format === "xml"
-          ? parseXML
-          : undefined;
-  if (args.length !== 2 || !parser) throw new Error(help);
+  const known = format === "json" || format === "yaml" || format === "xml";
+  if (args.length !== 2 || !known) throw new Error(help);
 
   let bytes: Buffer;
   try {
@@ -32,6 +25,17 @@ async function main(args: string[]): Promise<void> {
     throw error;
   }
 
+  if (format === "xml") {
+    console.log(
+      inspect(parseXMLBytes(bytes), {
+        depth: null,
+        maxArrayLength: null,
+        maxStringLength: null,
+      }),
+    );
+    return;
+  }
+
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
@@ -41,6 +45,7 @@ async function main(args: string[]): Promise<void> {
     throw new Error(`Invalid UTF-8 file: ${path}`);
   }
 
+  const parser = format === "json" ? parseJSON : parseYAML;
   console.log(
     inspect(parser(text), {
       depth: null,
