@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ParseError, parseYAML, parseYAMLStream } from "../src/index.js";
+import {
+  ParseError,
+  parseYAML,
+  parseYAMLBytes,
+  parseYAMLStream,
+  parseYAMLStreamBytes,
+} from "../src/index.js";
 
 describe("parseYAML block structure", () => {
   it("parses compact mapping items, nested lists and maps, and omitted values", () => {
@@ -325,5 +331,69 @@ describe("parseYAML errors", () => {
     expect(() => parseYAML("a:\r\n  b: *missing")).toThrow(
       /YAML line 2, column 6.*Undefined alias 'missing'/,
     );
+  });
+
+  describe("parseYAML schemas and canonical keys", () => {
+    it("supports the failsafe and JSON schemas", () => {
+      expect(
+        parseYAML("a: 1\nb: true\nc: null\nd:\n- 2\n- ~", {
+          schema: "failsafe",
+        }),
+      ).toEqual({ a: "1", b: "true", c: "null", d: ["2", "~"] });
+      expect(
+        parseYAML("a: 1\nb: TRUE\nc: ~\nd: null\ne: 0x10\nf: 1.5", {
+          schema: "json",
+        }),
+      ).toEqual({ a: 1, b: "TRUE", c: "~", d: null, e: "0x10", f: 1.5 });
+      expect(parseYAML("a:\n- ", { schema: "failsafe" })).toEqual({ a: [""] });
+      expect(parseYAML("a:\n- ", { schema: "core" })).toEqual({ a: [null] });
+    });
+
+    it("canonicalizes complex mapping keys", () => {
+      const input = "? {a: 1, b: 2}\n: first\n? {b: 2, a: 1}\n: second";
+      expect(parseYAML(input)).toEqual({
+        '{"a":1,"b":2}': "first",
+        '{"b":2,"a":1}': "second",
+      });
+      expect(() =>
+        parseYAML(input, { canonicalKeys: true, duplicateKeys: "error" }),
+      ).toThrow(/Duplicate mapping key/);
+    });
+  });
+
+  describe("parseYAML byte input and document BOMs", () => {
+    it("decodes UTF-16 and UTF-32 byte input", () => {
+      const text = "a: 1\n";
+      const utf16 = [0xff, 0xfe];
+      for (let index = 0; index < text.length; index++) {
+        const code = text.charCodeAt(index);
+        utf16.push(code & 0xff, code >> 8);
+      }
+      expect(parseYAMLBytes(new Uint8Array(utf16))).toEqual({ a: 1 });
+
+      const utf32 = [0x00, 0x00, 0xfe, 0xff];
+      for (let index = 0; index < text.length; index++) {
+        const code = text.charCodeAt(index);
+        utf32.push(
+          (code >>> 24) & 0xff,
+          (code >>> 16) & 0xff,
+          (code >>> 8) & 0xff,
+          code & 0xff,
+        );
+      }
+      expect(parseYAMLBytes(new Uint8Array(utf32))).toEqual({ a: 1 });
+      expect(() => parseYAMLBytes(new Uint8Array([0x61, 0x3a, 0xff]))).toThrow(
+        ParseError,
+      );
+    });
+
+    it("accepts a byte order mark at each document start", () => {
+      const text = "---\na: 1\n---\n\uFEFFb: 2\n";
+      expect(parseYAMLStreamBytes(new TextEncoder().encode(text))).toEqual([
+        { a: 1 },
+        { b: 2 },
+      ]);
+      expect(parseYAMLStream(text)).toEqual([{ a: 1 }, { b: 2 }]);
+    });
   });
 });

@@ -25,6 +25,10 @@ export interface YAMLParseOptions {
   maxDepth?: number;
   /** Maximum number of alias resolutions. Defaults to 10000. */
   maxAliasCount?: number;
+  /** YAML schema used for untagged plain scalars. Defaults to `"core"`. */
+  schema?: "failsafe" | "json" | "core";
+  /** Canonicalize complex mapping keys (sorted, type-stable). Defaults false. */
+  canonicalKeys?: boolean;
 }
 
 type Properties = { anchor?: string; tag?: string };
@@ -48,6 +52,7 @@ const floatPattern =
   /^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$/;
 const infPattern = /^[-+]?\.(?:inf|Inf|INF)$/;
 const nanPattern = /^\.(?:nan|Nan|NAN)$/;
+const jsonNumber = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 
 const doubles: Record<string, string> = {
   "0": "\0",
@@ -96,6 +101,88 @@ export function parseYAMLStream(
   return new Parser(input, options).parseStream();
 }
 
+export function parseYAMLBytes(
+  input: Uint8Array,
+  options: YAMLParseOptions = {},
+): unknown {
+  return parseYAML(decodeYAMLBytesSafe(input), options);
+}
+
+export function parseYAMLStreamBytes(
+  input: Uint8Array,
+  options: YAMLParseOptions = {},
+): YAMLValue[] {
+  return parseYAMLStream(decodeYAMLBytesSafe(input), options);
+}
+
+export function decodeYAMLBytes(input: Uint8Array): string {
+  let encoding = "utf-8";
+  all: {
+    if (
+      input[0] === 0x00 &&
+      input[1] === 0x00 &&
+      input[2] === 0xfe &&
+      input[3] === 0xff
+    ) {
+      encoding = "utf-32be";
+      break all;
+    }
+    if (
+      input[0] === 0xff &&
+      input[1] === 0xfe &&
+      input[2] === 0x00 &&
+      input[3] === 0x00
+    ) {
+      encoding = "utf-32le";
+      break all;
+    }
+    if (input[0] === 0xfe && input[1] === 0xff) encoding = "utf-16be";
+    else if (input[0] === 0xff && input[1] === 0xfe) encoding = "utf-16le";
+    else if (input[0] === 0xef && input[1] === 0xbb && input[2] === 0xbf)
+      encoding = "utf-8";
+  }
+  if (encoding === "utf-32be" || encoding === "utf-32le") {
+    const little = encoding === "utf-32le";
+    const offset = 4;
+    if ((input.length - offset) % 4 !== 0)
+      throw new Error("Truncated UTF-32 YAML input");
+    let text = "";
+    for (let index = offset; index < input.length; index += 4) {
+      const code = little
+        ? input[index] |
+          (input[index + 1] << 8) |
+          (input[index + 2] << 16) |
+          (input[index + 3] << 24)
+        : (input[index] << 24) |
+          (input[index + 1] << 16) |
+          (input[index + 2] << 8) |
+          input[index + 3];
+      if (code < 0 || code > 0x10ffff)
+        throw new Error("Invalid UTF-32 code point");
+      text += String.fromCodePoint(code);
+    }
+    return text;
+  }
+  try {
+    return new TextDecoder(encoding, { fatal: true }).decode(input);
+  } catch {
+    throw new Error(`Unable to decode YAML using encoding '${encoding}'`);
+  }
+}
+
+function decodeYAMLBytesSafe(input: Uint8Array): string {
+  try {
+    return decodeYAMLBytes(input);
+  } catch (error) {
+    throw new ParseError(
+      "YAML",
+      error instanceof Error ? error.message : "Unable to decode YAML bytes",
+      "",
+      0,
+    );
+  }
+}
+
 function validateOptions(options: YAMLParseOptions): void {
   const mode = options.documents ?? "error";
   if (mode !== "error" && mode !== "first" && mode !== "all")
@@ -112,6 +199,14 @@ function validateOptions(options: YAMLParseOptions): void {
   const maxAliasCount = options.maxAliasCount ?? DEFAULT_MAX_ALIASES;
   if (!Number.isInteger(maxAliasCount) || maxAliasCount < 0)
     throw new RangeError("maxAliasCount must be a non-negative integer");
+  const schema = options.schema ?? "core";
+  if (schema !== "failsafe" && schema !== "json" && schema !== "core")
+    throw new RangeError('schema must be "failsafe", "json", or "core"');
+  if (
+    options.canonicalKeys !== undefined &&
+    typeof options.canonicalKeys !== "boolean"
+  )
+    throw new RangeError("canonicalKeys must be a boolean");
 }
 
 function normalize(input: string): string {
@@ -132,6 +227,8 @@ class Parser {
   private readonly maxAliasCount: number;
   private readonly duplicateKeys: "error" | "last";
   private readonly numberMode: "number" | "string";
+  private readonly schema: "failsafe" | "json" | "core";
+  private readonly canonicalKeys: boolean;
 
   constructor(input: string, options: YAMLParseOptions) {
     this.text = normalize(input);
@@ -143,6 +240,8 @@ class Parser {
     this.maxAliasCount = options.maxAliasCount ?? DEFAULT_MAX_ALIASES;
     this.duplicateKeys = options.duplicateKeys ?? "last";
     this.numberMode = options.numbers ?? "number";
+    this.schema = options.schema ?? "core";
+    this.canonicalKeys = options.canonicalKeys ?? false;
 
     const bad = this.text.search(invalidChar);
     if (bad >= 0) this.fail("Invalid YAML character", bad);
@@ -152,6 +251,10 @@ class Parser {
     const documents: YAMLValue[] = [];
     this.skipBlockTrivia();
     while (!this.eof()) {
+      if (this.peek() === "\uFEFF") {
+        this.pos++;
+        this.skipBlockTrivia();
+      }
       let explicitEnd = false;
       this.tagHandles = new Map(coreHandles);
       this.yamlDirectiveSeen = false;
@@ -176,7 +279,7 @@ class Parser {
       }
 
       if (this.eof() || this.atDocStart() || this.atDocEnd()) {
-        documents.push(null);
+        documents.push(this.emptyValue());
       } else if (sameLine) {
         documents.push(this.parseBlockInlineNode({}, -1, 0, false));
       } else {
@@ -255,6 +358,10 @@ class Parser {
     if (this.peek() === "\n") {
       this.pos++;
       this.skipBlockTrivia();
+      if (this.peek() === "\uFEFF") {
+        this.pos++;
+        this.skipBlockTrivia();
+      }
       return false;
     }
     return true;
@@ -593,6 +700,19 @@ class Parser {
   // --- scalar resolution ----------------------------------------------
 
   private resolvePlain(raw: string): YAMLValue {
+    if (this.schema === "failsafe") return raw;
+    if (this.schema === "json") {
+      if (raw === "null") return null;
+      if (raw === "true") return true;
+      if (raw === "false") return false;
+      if (jsonNumber.test(raw)) {
+        if (this.numberMode === "string") return raw;
+        return decimalInt.test(raw)
+          ? this.parseInteger(raw)
+          : this.parseFloat(raw);
+      }
+      return raw;
+    }
     if (
       raw === "" ||
       raw === "~" ||
@@ -608,6 +728,10 @@ class Parser {
     if (floatPattern.test(raw) || infPattern.test(raw) || nanPattern.test(raw))
       return this.numberMode === "string" ? raw : this.parseFloat(raw);
     return raw;
+  }
+
+  private emptyValue(): YAMLValue {
+    return this.schema === "core" ? null : "";
   }
 
   private parseInteger(raw: string): number {
@@ -791,7 +915,7 @@ class Parser {
   private finishNull(properties: Properties): YAMLValue {
     const value =
       properties.tag === undefined
-        ? null
+        ? this.emptyValue()
         : this.applyScalarTag("", true, properties.tag);
     this.registerAnchor(properties, value);
     return value;
@@ -903,7 +1027,7 @@ class Parser {
           this.columnAt(this.pos) > indent
         )
           item = this.parseBlockNode(indent, depth + 1);
-        else item = null;
+        else item = this.emptyValue();
       } else {
         item = this.parseBlockNode(indent, depth + 1);
       }
@@ -939,8 +1063,8 @@ class Parser {
       if (this.isExplicitKey()) {
         this.pos++;
         this.skipSpaces();
-        let key: YAMLValue = null;
-        let value: YAMLValue = null;
+        let key: YAMLValue = this.emptyValue();
+        let value: YAMLValue = this.emptyValue();
         const keyLine = this.lineIndexOf(this.pos);
 
         if (this.eof() || this.peek() === "\n" || this.peek() === "#") {
@@ -1015,13 +1139,13 @@ class Parser {
     if (this.eof() || this.peek() === "\n") {
       if (this.peek() === "\n") this.pos++;
       this.skipBlockTrivia();
-      if (this.eof() || this.atDocumentBoundary()) return null;
+      if (this.eof() || this.atDocumentBoundary()) return this.emptyValue();
       const column = this.columnAt(this.pos);
       if (column > indent)
         return this.parseBlockNode(indent, depth + 1, false, true);
       if (column === indent && this.isSeqEntry())
         return this.parseBlockSequence(indent, {}, depth + 1);
-      return null;
+      return this.emptyValue();
     }
     if (allowSequence) {
       if (this.isSeqEntry())
@@ -1112,10 +1236,38 @@ class Parser {
       return String(value);
     if (value instanceof Uint8Array)
       return Buffer.from(value).toString("base64");
+    if (this.canonicalKeys) return this.canonicalKey(value, new Set());
     try {
       return JSON.stringify(value);
     } catch {
       this.fail("Unsupported recursive complex mapping key");
+    }
+  }
+
+  private canonicalKey(value: YAMLValue, seen: Set<object>): string {
+    if (value === null) return "null";
+    if (typeof value === "string") return JSON.stringify(value);
+    if (typeof value === "boolean" || typeof value === "number")
+      return String(value);
+    if (value instanceof Uint8Array)
+      return `!!binary ${Buffer.from(value).toString("base64")}`;
+    if (seen.has(value)) this.fail("Recursive complex mapping key");
+    seen.add(value);
+    try {
+      if (Array.isArray(value))
+        return `[${value.map((item) => this.canonicalKey(item, seen)).join(",")}]`;
+      const entries = Object.keys(value)
+        .sort()
+        .map(
+          (key) =>
+            `${JSON.stringify(key)}:${this.canonicalKey(
+              (value as Record<string, YAMLValue>)[key],
+              seen,
+            )}`,
+        );
+      return `{${entries.join(",")}}`;
+    } finally {
+      seen.delete(value);
     }
   }
 
@@ -1679,7 +1831,7 @@ class Parser {
 
       let item: YAMLValue;
       if (this.peek() === ":" && this.isColonSeparator()) {
-        item = null;
+        item = this.emptyValue();
       } else {
         item = this.parseFlowNode(depth + 1);
       }
@@ -1693,7 +1845,7 @@ class Parser {
           this.fail("Implicit key cannot span lines in a flow sequence");
         this.pos++;
         this.skipFlowWhitespace();
-        let value: YAMLValue = null;
+        let value: YAMLValue = this.emptyValue();
         if (this.peek() !== "," && this.peek() !== "]")
           value = this.parseFlowNode(depth + 1);
         const key = this.keyToString(item);
@@ -1760,10 +1912,10 @@ class Parser {
         this.peek() === "," ||
         (this.peek() === ":" && this.isColonSeparator())
       )
-        keyInfo = { value: null, merge: false };
+        keyInfo = { value: this.emptyValue(), merge: false };
       else keyInfo = this.parseFlowKey(depth + 1);
       this.skipFlowWhitespace();
-      let value: YAMLValue = null;
+      let value: YAMLValue = this.emptyValue();
       if (this.peek() === ":") {
         this.pos++;
         this.skipFlowWhitespace();

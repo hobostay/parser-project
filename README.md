@@ -28,6 +28,7 @@ npm run format:check
 import {
   parseJSON,
   parseYAML,
+  parseYAMLBytes,
   parseYAMLStream,
   parseXML,
   ParseError,
@@ -43,6 +44,8 @@ const lossless = parseJSON('{"id":9007199254740993}', {
 const yaml: unknown = parseYAML("ready: true\nvalues:\n  - 1\n  - 2");
 const losslessYaml = parseYAML("id: 9007199254740993", { numbers: "string" });
 const documents = parseYAMLStream("---\na: 1\n---\nb: 2\n");
+const yamlFromBytes = parseYAMLBytes(new TextEncoder().encode("a: 1\n"));
+const failsafe = parseYAML("answer: 42", { schema: "failsafe" });
 const xml: XMLNode = parseXML('<p id="1">Hello <b/> world.</p>');
 
 if (xml.type === "element") {
@@ -86,17 +89,18 @@ npm run parse -- xml examples/data.xml
 
 ### YAML
 
-解析器按 YAML 1.2 的结构实现：块式/流式集合共用递归下降解析器，缩进决定块层级，流式节点由括号和逗号定界；标量按核心模式解析，锚点、标签和合并键在节点构造时应用。
+解析器按 YAML 1.2 的结构实现：块式/流式集合共用递归下降解析器，缩进决定块层级，流式节点由括号和逗号定界；标量按所选 schema 解析，锚点、标签和合并键在节点构造时应用。
 
 - 块结构：块映射、块序列、indentless 序列、紧凑嵌套（`- key: value`、`- - item`）、显式键 `? key` / `: value`、空键和空值、注释与空行。
 - 流结构：嵌套和多行 `[a, {b: c}]`、单对映射 `[a: b]`、空键/空值、尾随逗号、注释。流式续行必须比所属块缩进更深。
-- 标量：核心模式（空值/`~`/`null`、`true`/`false`、十进制与 `0o`/`0x` 整数、小数/指数/`.inf`/`.nan`，其余为字符串），普通、单引号、双引号及多行折叠。双引号支持 `\0 \a \b \t \n \v \f \r \e \" \\ \/ \N \_ \L \P \xXX \uXXXX \UXXXXXXXX` 和转义换行。日期保留为字符串。
+- 标量：支持 `failsafe`（全部为字符串）、`json`（`null`/`true`/`false` 与 JSON 数字，其余为字符串）和 `core`（默认；空值/`~`/`null`、`true`/`false`、十进制与 `0o`/`0x` 整数、小数/指数/`.inf`/`.nan`，其余为字符串）三种 schema。普通、单引号、双引号及多行折叠都支持。双引号支持 `\0 \a \b \t \n \v \f \r \e \" \\ \/ \N \_ \L \P \xXX \uXXXX \UXXXXXXXX` 和转义换行。日期保留为字符串。
 - 块标量：`|` 与 `>`，缩进指示符（1-9）与 chomping（`-`/`+`），支持更多缩进行、前导空行和行尾空白规则。
 - 锚点/别名：可用于任意节点，别名返回同一引用并支持递归结构；未定义别名报错，使用次数由 `maxAliasCount`（默认 10000）限制。
 - 标签：`!!str`、`!!null`、`!!bool`、`!!int`、`!!float`、`!!binary`（返回 `Uint8Array`）以及 `!!seq`/`!!map`/`!!set`/`!!omap`/`!!pairs`；支持 `%TAG` 句柄、`!<verbatim>` 和非特定标签 `!`（标量按字符串处理），未知标签保留底层值。
-- 合并键 `<<` 接受映射或映射序列；复杂映射键通过 `JSON.stringify` 转成字符串键。
-- 文档流：支持 `---`/`...`、`%YAML` 与 `%TAG` 指令、未知指令忽略和 BOM。默认拒绝多文档；`documents: "first"` 返回第一个文档，`"all"` 返回数组（也可使用 `parseYAMLStream`）。
-- 选项：`duplicateKeys` 默认 `"last"`（可设 `"error"`），`numbers: "string"` 保留数字原文，`maxDepth` 默认 1000，`maxAliasCount` 默认 10000。
+- 合并键 `<<` 接受映射或映射序列；复杂映射键默认通过 `JSON.stringify` 转成字符串键，`canonicalKeys: true` 时使用排序、类型稳定的规范形式（循环键报错）。
+- 文档流：支持 `---`/`...`、`%YAML` 与 `%TAG` 指令、未知指令忽略，以及流开头和每个文档开头的 BOM。默认拒绝多文档；`documents: "first"` 返回第一个文档，`"all"` 返回数组（也可使用 `parseYAMLStream`）。
+- 字节输入：`parseYAMLBytes` / `parseYAMLStreamBytes` 识别 UTF-8、UTF-16LE/BE 和 UTF-32LE/BE BOM 并严格解码；无 BOM 时按 UTF-8 处理。
+- 选项：`duplicateKeys` 默认 `"last"`（可设 `"error"`），`numbers: "string"` 保留数字原文，`schema` 默认 `"core"`，`canonicalKeys` 默认 `false`，`maxDepth` 默认 1000，`maxAliasCount` 默认 10000。空节点按 schema 解析（core 为 `null`，failsafe/json 为 `""`）。
 - 会报错的情况：制表符用作缩进、文档标记出现在引号或流式集合内、流式序列中跨行的隐式键、非法转义、未定义别名、别名节点附加锚点或标签、重复 `%YAML` 指令、`%YAML` 后的多余内容。解析器不读取外部资源。
 
 ### XML
