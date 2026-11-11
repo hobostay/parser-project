@@ -31,6 +31,7 @@ import {
   parseYAMLBytes,
   parseYAMLStream,
   parseXML,
+  parseXMLDocument,
   ParseError,
 } from "parser-project";
 import type { XMLNode } from "parser-project";
@@ -47,6 +48,9 @@ const documents = parseYAMLStream("---\na: 1\n---\nb: 2\n");
 const yamlFromBytes = parseYAMLBytes(new TextEncoder().encode("a: 1\n"));
 const failsafe = parseYAML("answer: 42", { schema: "failsafe" });
 const xml: XMLNode = parseXML('<p id="1">Hello <b/> world.</p>');
+const document = parseXMLDocument(
+  '<?xml version="1.0"?><p><!--c--><![CDATA[x]]></p>',
+);
 
 if (xml.type === "element") {
   console.log(xml.name, xml.attributes, xml.children);
@@ -105,12 +109,16 @@ npm run parse -- xml examples/data.xml
 
 ### XML
 
-游标扫描标签、属性和文本。每个元素由一个递归调用处理，调用返回前校验结束标签。文本和子元素按源顺序加入同一个子节点数组。
+解析器执行完整的 XML 良构性检查（XML 1.0，接受 1.1 声明及 1.1 字符引用规则），不加载外部 DTD 或外部实体。
 
-- 支持单个根元素、常规和自闭合标签、带引号的属性、嵌套元素、文本、注释、可选的 XML 1.0 声明和 UTF-8 BOM。声明中的编码可以省略，或指定 UTF-8。
-- 标签和属性名支持 ASCII 字母、下划线和冒号起始，后续可包含数字、点和连字符。名称区分大小写，冒号作为名字的一部分。支持五个预定义实体及十进制、十六进制字符引用。
-- 注释被跳过。保留元素内的文本空白和混合内容顺序，按 XML 规则规范化字面换行和属性中的字面空白。重复属性、未知实体、标签不匹配、多根元素和根外的非空白文本会报错。
-- DTD、外部实体、CDATA、通用处理指令、非 ASCII 名称和命名空间语义超出支持范围。解析器只读取传入的字符串，外部资源没有解析或网络访问路径。
+- 文档结构：可选 XML 声明（`version`/`encoding`/`standalone`）、Misc（注释、处理指令、空白）、至多一个 DOCTYPE、单个根元素、根后 Misc，以及可选的 UTF-8 BOM。`parseXML` 返回根元素；`parseXMLDocument` 返回声明、DOCTYPE 和完整的文档子节点序列。
+- 名称支持 XML 1.0 的 Unicode 名称字符；冒号作为普通名称字符保留，不解析命名空间语义。
+- 元素/属性：常规和自闭合标签、带引号属性、属性去重、混合内容顺序、文本空白保留；属性按 XML 规则规范化字面空白，字符引用的空白不受影响。
+- 节点：文本、CDATA（`type: "cdata"`）、注释和处理指令。注释和处理指令默认跳过，可用 `preserveComments` / `preserveProcessingInstructions` 保留；`parseXMLDocument` 默认全部保留。
+- 引用：五个预定义实体、十进制/十六进制字符引用，以及内部 DTD 声明的通用实体。实体替换文本可包含标记，支持嵌套展开和循环检测；展开次数由 `maxEntityExpansions`（默认 10000）限制。
+- DTD：接受 `SYSTEM`/`PUBLIC` 外部标识但不加载；解析内部子集中的 `ENTITY`（通用和参数实体）和 `ATTLIST` 默认属性，并跳过 `ELEMENT`/`NOTATION` 声明。参数实体可用于内部子集声明和实体值。
+- 会报错的情况：重复属性、未声明/外部/未解析实体、递归实体、实体在属性值中引入 `<`、重复或非法的 XML 声明、XML 目标处理指令、注释中的 `--`、文本中的 `]]>`、CDATA/引号/注释未闭合、标签不匹配、多根元素和根外内容。
+- 不支持：DTD 内容模型验证、外部实体或外部 DTD 加载、命名空间前缀解析，以及 XML 1.1 的 NEL/LS 行分隔扩展。外部实体和外部 DTD 永远不会被读取，因此没有 XXE 或网络访问路径。
 
 三个解析器都在内存中解析完整输入，极深的嵌套受 JavaScript 调用栈限制。
 

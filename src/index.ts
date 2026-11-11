@@ -9,5 +9,16 @@ export {
   parseYAMLStreamBytes,
 } from "./parsers/yaml-parser.js";
 export type { YAMLParseOptions, YAMLValue } from "./parsers/yaml-parser.js";
-export { parseXML } from "./parsers/xml-parser.js";
-export type { XMLElement, XMLNode, XMLText } from "./parsers/xml-parser.js";
+export { parseXML, parseXMLDocument } from "./parsers/xml-parser.js";
+export type {
+  XMLCData,
+  XMLComment,
+  XMLDeclaration,
+  XMLDoctype,
+  XMLDocument,
+  XMLElement,
+  XMLNode,
+  XMLParseOptions,
+  XMLProcessingInstruction,
+  XMLText,
+} from "./parsers/xml-parser.js";
